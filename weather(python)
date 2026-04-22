@@ -1,0 +1,141 @@
+import requests
+import pandas as pd
+import numpy as np
+import io
+from google.colab import files
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.metrics import accuracy_score, precision_score, f1_score
+from datetime import datetime, timedelta
+import pytz
+
+# --- CONFIGURATION ---
+API_KEY = "3014441de202aa51749c40cbd1462620"
+BASE_URL = "https://api.openweathermap.org/data/2.5/weather"
+
+def get_current_weather(city):
+    url = f"{BASE_URL}?q={city}&appid={API_KEY}&units=metric"
+    try:
+        response = requests.get(url)
+        data = response.json()
+        if response.status_code != 200:
+            print(f"❌ Error: {data.get('message', 'City not found')}")
+            return None
+        return {
+            "city": data["name"], 
+            "current_temp": round(data["main"]["temp"]),
+            "temp_min": round(data["main"]["temp_min"]), 
+            "temp_max": round(data["main"]["temp_max"]),
+            "humidity": data["main"]["humidity"], 
+            "pressure": data["main"]["pressure"],
+            "description": data["weather"][0]["description"], 
+            "wind_speed": data["wind"]["speed"],
+            "wind_deg": data["wind"].get("deg", 0), 
+            "country": data["sys"]["country"]
+        }
+    except:
+        print("❌ Error: Connection to Weather API failed.")
+        return None
+
+def prepare_regression_data(data, feature):
+    X, y = [], []
+    values = data[feature].values
+    for i in range(len(values) - 1):
+        X.append([values[i]])
+        y.append(values[i+1])
+    return np.array(X), np.array(y)
+
+def weather_view():
+    print("ACTION REQUIRED: PLEASE UPLOAD YOUR 'weather.csv' FILE")
+    uploaded = files.upload() 
+    if not uploaded: return
+
+    file_name = list(uploaded.keys())[0]
+    historical_data = pd.read_csv(io.BytesIO(uploaded[file_name])).dropna()
+
+    # --- STEP 1: PREPARE DATA ---
+    le_wind = LabelEncoder()
+    le_rain = LabelEncoder()
+    historical_data['WindGustDir'] = le_wind.fit_transform(historical_data['WindGustDir'].astype(str))
+    historical_data['RainTomorrow'] = le_rain.fit_transform(historical_data['RainTomorrow'].astype(str))
+    
+    X_rain = historical_data.drop(['RainTomorrow'], axis=1)
+    y_rain = historical_data['RainTomorrow']
+
+    # --- STEP 2: SPLIT DATA FOR METRICS ---
+    # 80% for training, 20% for calculating accuracy/precision
+    X_train, X_test, y_train, y_test = train_test_split(X_rain, y_rain, test_size=0.2, random_state=42)
+
+    # --- STEP 3: TRAIN MODELS ---
+    # Rain Classifier
+    rain_model = RandomForestClassifier(n_estimators=100, random_state=42).fit(X_train, y_train)
+    
+    # Calculate Metrics using the test set
+    y_pred = rain_model.predict(X_test)
+    acc = accuracy_score(y_test, y_pred)
+    prec = precision_score(y_test, y_pred, zero_division=0)
+    f1 = f1_score(y_test, y_pred, zero_division=0)
+
+    # Temperature Regressor
+    X_t, y_t = prepare_regression_data(historical_data, 'Temp')
+    temp_model = RandomForestRegressor(n_estimators=100, random_state=42).fit(X_t, y_t)
+    
+    # Humidity Regressor
+    X_h, y_h = prepare_regression_data(historical_data, 'Humidity')
+    humid_model = RandomForestRegressor(n_estimators=100, random_state=42).fit(X_h, y_h)
+
+    # --- STEP 4: USER INPUT ---
+    city = input("\nEnter City Name: ")
+    current = get_current_weather(city)
+    if not current: return
+
+    # --- STEP 5: PREDICTIONS ---
+    # Rain Prediction
+    val = int((current['wind_deg'] / 22.5) + 0.5)
+    compass_points = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
+    compass_dir = compass_points[(val % 16)]
+    enc_dir = le_wind.transform([compass_dir])[0] if compass_dir in le_wind.classes_ else 0
+
+    input_df = pd.DataFrame([[
+        current['temp_min'], current['temp_max'], enc_dir,
+        current['wind_speed'], current['humidity'], current['pressure'], current['current_temp']
+    ]], columns=X_rain.columns)
+    
+    rain_pred = rain_model.predict(input_df)[0]
+    rain_status = "Likely (Yes)" if rain_pred == 1 else "Unlikely (No)"
+
+    # Future Forecasting (Next 5 Hours)
+    future_forecast = []
+    last_t, last_h = current['current_temp'], current['humidity']
+    tz = pytz.timezone('Asia/Karachi') 
+    now = datetime.now(tz)
+
+    for i in range(1, 6):
+        pred_t = temp_model.predict([[last_t]])[0]
+        pred_h = humid_model.predict([[last_h]])[0]
+        future_time = (now + timedelta(hours=i)).strftime("%H:00")
+        future_forecast.append({"time": future_time, "temp": round(pred_t, 1), "humid": round(pred_h, 1)})
+        last_t, last_h = pred_t, pred_h
+
+    # --- STEP 6: DISPLAY RESULTS ---
+    print("\n" + "="*55)
+    print(f"📍 LOCATION: {current['city'].upper()}, {current['country']}")
+    print(f"☁️  CONDITION: {current['description'].capitalize()}")
+    print(f"🌡️  CURRENT TEMP: {current['current_temp']}°C | 💧 HUMIDITY: {current['humidity']}%")
+    print(f"☔ RAIN TOMORROW: {rain_status}")
+    print("="*55)
+
+    print(f"\n{'TIME':<12} | {'FORECASTED TEMP':<18} | {'HUMIDITY':<10}")
+    print("-" * 55)
+    for row in future_forecast:
+        print(f"{row['time']:<12} | {row['temp']:<18}°C | {row['humid']:<10}%")
+    
+    print("\n" + "="*55)
+    print("--- MODEL EVALUATION (RAIN PREDICTION) ---")
+    print(f"Accuracy  : {acc * 100:.2f}%")
+    print(f"Precision : {prec:.2f}")
+    print(f"F1 Score  : {f1:.2f}")
+    print("="*55)
+
+weather_view()
